@@ -1,64 +1,34 @@
-import { Client, GatewayIntentBits, Events, EmbedBuilder, SlashCommandBuilder, Routes } from 'discord.js';
+import { Client, GatewayIntentBits, Events, EmbedBuilder, REST, Routes } from 'discord.js';
 import crypto from 'crypto';
 import https from 'https';
 
 // ─── Config ─────────────────────────────────────────────────
-// All secrets come from environment variables. Set these on your
-// hosting platform (or in a .env file):
+// Only TWO env vars are required:
 //   BOT_TOKEN     — Discord bot token from the Developer Portal
-//   CLIENT_ID     — Application ID from the Developer Portal
-//   GUILD_ID      — (optional) server ID for instant command
-//                   registration. Omit for global commands (1hr
-//                   propagation delay).
 //   DATABASE_URL  — Turso/libsql URL for the NEXO API database
-//                   (same one Cloudflare Pages uses)
-//   NEXO_SITE_BASE — (optional) the website base URL, used in the
-//                   message we send to users. Defaults to
-//                   https://nexoapi.lol
+//
+// Everything else is optional:
+//   GUILD_ID      — a server ID for INSTANT command registration.
+//                   Omit and commands register globally (~1hr).
+//   OWNER_IDS     — comma-separated Discord user IDs who can run
+//                   /apikey. Empty = everyone (not recommended).
+//   NEXO_SITE_BASE — website URL used in messages (default
+//                   https://nexoapi.lol)
+//
+// No CLIENT_ID needed — the bot fetches its own application ID from
+// the token. No register-commands.js step — commands auto-register
+// on startup.
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
-const CLIENT_ID = process.env.CLIENT_ID;
-const GUILD_ID = process.env.GUILD_ID; // optional
+const GUILD_ID = process.env.GUILD_ID || '';
 const NEXO_SITE_BASE = (process.env.NEXO_SITE_BASE || 'https://nexoapi.lol').replace(/\/$/, '');
-
-// ─── API key generation ─────────────────────────────────────
-// Generates a 32-char alphanumeric key, inserts it into the
-// ApiKey table in the Turso database, and returns it.
-async function generateApiKey(label) {
-  const key = crypto.randomBytes(16).toString('hex'); // 32 chars
-  const id = crypto.randomUUID();
-  const now = new Date().toISOString();
-
-  const dbUrl = process.env.DATABASE_URL;
-  if (!dbUrl || !dbUrl.startsWith('libsql://')) {
-    throw new Error('DATABASE_URL not set or not a libsql:// URL');
-  }
-
-  let authToken = '';
-  let urlWithoutToken = dbUrl;
-  try {
-    const parsed = new URL(dbUrl);
-    authToken = parsed.searchParams.get('authToken') || '';
-    parsed.searchParams.delete('authToken');
-    urlWithoutToken = parsed.toString().replace(/\?$/, '');
-  } catch {}
-
-  const sql = `INSERT INTO "ApiKey" ("id", "key", "label", "premium", "active", "useCount", "lastUsedAt", "createdAt", "updatedAt") VALUES ('${id}', '${key}', '${label}', 1, 1, 0, NULL, '${now}', '${now}')`;
-
-  const result = await tursoExecute(urlWithoutToken, authToken, sql);
-  if (!result.ok) {
-    throw new Error(`DB error: ${result.error || 'unknown'}`);
-  }
-
-  return key;
-}
 
 // ─── KeyGrant upsert ───────────────────────────────────────
 // Upserts a KeyGrant row for a Discord user. When that user signs
 // in to the website with Discord, their dashboard shows a
 // "Generate my key" banner and they can claim the key in one click.
-// Re-running /apikey for the same user resets claimed=false so
-// they can claim again (e.g. after their old key expired).
+// The key is then LOCKED to their account — they can see its usage,
+// regenerate it, or delete it from the dashboard anytime.
 async function upsertKeyGrant(discordUserId, discordUsername, tierPreset, grantedBy) {
   const dbUrl = process.env.DATABASE_URL;
   if (!dbUrl || !dbUrl.startsWith('libsql://')) {
@@ -76,14 +46,9 @@ async function upsertKeyGrant(discordUserId, discordUsername, tierPreset, grante
 
   const id = crypto.randomUUID();
   const now = new Date().toISOString();
-  // Escape single quotes in username to prevent SQL injection
   const safeName = (discordUsername || '').replace(/'/g, "''");
   const safeGrantedBy = (grantedBy || '').replace(/'/g, "''");
 
-  // Upsert: if the discordUserId already has a grant, reset it
-  // (claimed=false, update tier/username). SQLite ON CONFLICT
-  // requires the conflict target to be a UNIQUE constraint —
-  // KeyGrant.discordUserId is @unique so this works.
   const sql = `INSERT INTO "KeyGrant" ("id", "discordUserId", "discordUsername", "tierPreset", "claimed", "grantedBy", "createdAt", "updatedAt") VALUES ('${id}', '${discordUserId}', ${safeName ? `'${safeName}'` : 'NULL'}, '${tierPreset}', 0, ${safeGrantedBy ? `'${safeGrantedBy}'` : 'NULL'}, '${now}', '${now}') ON CONFLICT("discordUserId") DO UPDATE SET "discordUsername" = excluded."discordUsername", "tierPreset" = excluded."tierPreset", "claimed" = 0, "claimedByUserId" = NULL, "claimedKeyId" = NULL, "grantedBy" = excluded."grantedBy", "updatedAt" = excluded."updatedAt"`;
 
   const result = await tursoExecute(urlWithoutToken, authToken, sql);
@@ -95,10 +60,8 @@ async function upsertKeyGrant(discordUserId, discordUsername, tierPreset, grante
 }
 
 // ─── Turso HTTP API helper ──────────────────────────────────
-// Calls Turso's /v2/pipeline endpoint to execute raw SQL.
 async function tursoExecute(dbUrl, authToken, sql) {
   const httpUrl = dbUrl.replace('libsql://', 'https://').replace('http://', 'https://');
-
   const body = JSON.stringify({
     requests: [{ type: 'execute', stmt: { sql } }],
   });
@@ -139,8 +102,50 @@ const client = new Client({
   intents: [GatewayIntentBits.Guilds],
 });
 
-client.once(Events.ClientReady, (c) => {
+client.once(Events.ClientReady, async (c) => {
   console.log(`✅ Bot logged in as ${c.user.tag}`);
+
+  // Auto-register slash commands — no separate register script needed.
+  // The application ID comes straight from the bot token.
+  try {
+    const rest = new REST({ version: '10' }).setToken(BOT_TOKEN);
+    const app = await rest.get(Routes.oauth2CurrentApplication());
+    const appId = app.id;
+
+    const commands = [
+      new (await import('discord.js')).SlashCommandBuilder()
+        .setName('apikey')
+        .setDescription('Grant a user a NEXO API key they claim from the website dashboard')
+        .addUserOption((option) =>
+          option
+            .setName('user')
+            .setDescription('The Discord user to grant the key to')
+            .setRequired(true),
+        )
+        .addStringOption((option) =>
+          option
+            .setName('tier')
+            .setDescription('The tier for the granted key')
+            .setRequired(false)
+            .addChoices(
+              { name: '1 Month (bypass)', value: '1month' },
+              { name: '3 Months (bypass + scripts + executors)', value: '3month' },
+              { name: 'Lifetime (all scopes)', value: 'lifetime' },
+            ),
+        )
+        .toJSON(),
+    ];
+
+    if (GUILD_ID) {
+      await rest.put(Routes.applicationGuildCommands(appId, GUILD_ID), { body: commands });
+      console.log(`✅ /apikey registered instantly in guild ${GUILD_ID}`);
+    } else {
+      await rest.put(Routes.applicationCommands(appId), { body: commands });
+      console.log('✅ /apikey registered globally (takes up to ~1hr to appear everywhere)');
+    }
+  } catch (err) {
+    console.error('⚠️ Command registration failed:', err?.message || err);
+  }
 });
 
 // ─── Owner/admin IDs ───────────────────────────────────────
@@ -154,142 +159,70 @@ function isAuthorized(userId) {
   return OWNER_IDS.includes(userId);
 }
 
-const cooldowns = new Map();
-const COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
-
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
+  if (interaction.commandName !== 'apikey') return;
 
-  // ─── /apikeydm: generate + DM a key directly ──────────────
-  if (interaction.commandName === 'apikeydm') {
-    if (!isAuthorized(interaction.user.id)) {
-      await interaction.reply({
-        content: '❌ You are not authorized to use this command. Only the bot owner can generate API keys.',
-        ephemeral: true,
-      });
-      return;
-    }
-
-    const now = Date.now();
-    const lastUsed = cooldowns.get(interaction.user.id);
-    if (lastUsed && now - lastUsed < COOLDOWN_MS) {
-      const remaining = Math.ceil((COOLDOWN_MS - (now - lastUsed)) / 60000);
-      await interaction.reply({
-        content: `You're on cooldown. Try again in ${remaining} minute(s).`,
-        ephemeral: true,
-      });
-      return;
-    }
-
-    await interaction.deferReply({ ephemeral: true });
-
-    try {
-      const targetUser = interaction.options.getUser('user') || interaction.user;
-      const isForOther = targetUser.id !== interaction.user.id;
-
-      const label = `Discord:${targetUser.username} (${targetUser.id})`;
-      const key = await generateApiKey(label);
-
-      cooldowns.set(interaction.user.id, now);
-
-      const embed = new EmbedBuilder()
-        .setColor(0xfb923c)
-        .setTitle('🔑 Your NEXO API Key')
-        .setDescription(isForOther
-          ? `You've been given a premium NEXO API key by **${interaction.user.username}**. Keep it private — anyone with this key can use the NEXO bypass API.`
-          : 'Here is your premium API key. Keep it private — anyone with this key can use the NEXO bypass API.')
-        .addFields(
-          { name: 'API Key', value: `\`${key}\``, inline: false },
-          { name: 'Type', value: 'Premium', inline: true },
-          { name: 'Status', value: 'Active', inline: true },
-          { name: 'Created', value: `<t:${Math.floor(now / 1000)}:R>`, inline: true },
-        )
-        .addFields({
-          name: 'How to use',
-          value: '```\nGET https://nexoapi.pages.dev/api/bypass?apikey=YOUR_KEY&url=TARGET_URL\n```',
-          inline: false,
-        })
-        .addFields({
-          name: 'Rate limits',
-          value: 'Default: 20 requests per minute per IP. Contact an admin for higher limits.',
-          inline: false,
-        })
-        .setFooter({ text: 'NEXO API · Powered by alysse.top' })
-        .setTimestamp();
-
-      await targetUser.send({ embeds: [embed] });
-
-      await interaction.editReply({
-        content: isForOther
-          ? `✅ API key generated and DM'd to **${targetUser.username}**.`
-          : '✅ API key generated and sent to your DMs! Check your messages.',
-      });
-    } catch (err) {
-      console.error('apikeydm error:', err);
-      await interaction.editReply({
-        content: `❌ Failed to generate API key: ${err.message}`,
-      });
-    }
+  if (!isAuthorized(interaction.user.id)) {
+    await interaction.reply({
+      content: '❌ You are not authorized to use this command. Only the bot owner can grant API keys.',
+      ephemeral: true,
+    });
     return;
   }
 
-  // ─── /apikey: grant a key the user claims from the dashboard ─
-  if (interaction.commandName === 'apikey') {
-    if (!isAuthorized(interaction.user.id)) {
-      await interaction.reply({
-        content: '❌ You are not authorized to use this command. Only the bot owner can grant API keys.',
-        ephemeral: true,
-      });
-      return;
-    }
+  const targetUser = interaction.options.getUser('user', true);
+  const tier = interaction.options.getString('tier') || '1month';
 
-    const targetUser = interaction.options.getUser('user', true); // required
-    const tier = interaction.options.getString('tier') || '1month';
+  await interaction.deferReply({ ephemeral: true });
 
-    await interaction.deferReply({ ephemeral: true });
+  try {
+    await upsertKeyGrant(targetUser.id, targetUser.username, tier, interaction.user.id);
 
+    const tierLabel = tier === 'lifetime' ? 'Lifetime (all scopes, never expires)'
+      : tier === '3month' ? '3 Months (bypass + scripts + executors)'
+      : '1 Month (bypass)';
+
+    // DM the target user — they go to the website to make their key.
+    // The bot NEVER DMs the key itself.
     try {
-      const grant = await upsertKeyGrant(
-        targetUser.id,
-        targetUser.username,
-        tier,
-        interaction.user.id,
-      );
-
-      const tierLabel = tier === 'lifetime' ? 'Lifetime (all scopes, never expires)'
-        : tier === '3month' ? '3 Months (bypass + scripts + executors)'
-        : '1 Month (bypass)';
-
-      // DM the target user so they know they have a grant waiting
-      try {
-        const dmEmbed = new EmbedBuilder()
-          .setColor(0x38bdf8)
-          .setTitle('✨ You\'ve been granted a NEXO API key')
-          .setDescription(`**${interaction.user.username}** has granted you a **${tierLabel}** NEXO API key.\n\nTo claim it:\n1. Go to **${NEXO_SITE_BASE}/login**\n2. Sign in with **Discord**\n3. Open your **[Dashboard](${NEXO_SITE_BASE}/dashboard)**\n4. Click **"Generate my key"**\n\nThe key will be linked to your account — you can see its usage, regenerate it, or delete it anytime from the dashboard.`)
-          .setFooter({ text: 'NEXO API · Powered by nexoapi.lol' })
-          .setTimestamp();
-        await targetUser.send({ embeds: [dmEmbed] });
-      } catch (dmErr) {
-        // DM might fail if the user has DMs closed — not fatal
-        console.log(`Could not DM ${targetUser.username}: ${dmErr.message}`);
-      }
-
-      await interaction.editReply({
-        content: `✅ Key grant armed for **${targetUser.username}** (${tierLabel}).\nThey can now sign in at ${NEXO_SITE_BASE}/login with Discord and claim the key from their **[Dashboard](${NEXO_SITE_BASE}/dashboard)**.\n\nRe-running \`/apikey\` for the same user resets the grant so they can claim a fresh key.`,
-      });
-    } catch (err) {
-      console.error('apikey error:', err);
-      await interaction.editReply({
-        content: `❌ Failed to grant key: ${err.message}`,
-      });
+      const dmEmbed = new EmbedBuilder()
+        .setColor(0xffffff)
+        .setTitle('You\'ve been granted a NEXO API key')
+        .setDescription(
+          `**${interaction.user.username}** granted you a **${tierLabel}** NEXO API key.\n\n` +
+          `**To make your key:**\n` +
+          `1. Go to **${NEXO_SITE_BASE}/login**\n` +
+          `2. Sign in with **Discord**\n` +
+          `3. Open your **[Dashboard](${NEXO_SITE_BASE}/dashboard)**\n` +
+          `4. Click **"Generate my key"**\n\n` +
+          `Your key gets locked to your account — you can see its requests, regenerate it, or delete it anytime from the dashboard.`
+        )
+        .setFooter({ text: 'NEXO API' })
+        .setTimestamp();
+      await targetUser.send({ embeds: [dmEmbed] });
+    } catch (dmErr) {
+      console.log(`Could not DM ${targetUser.username}: ${dmErr?.message || dmErr}`);
     }
-    return;
+
+    await interaction.editReply({
+      content: `✅ Key grant armed for **${targetUser.username}** (${tierLabel}).\nThey've been DM'd a link — they sign in at ${NEXO_SITE_BASE}/login with Discord and claim the key from their **[Dashboard](${NEXO_SITE_BASE}/dashboard)**.\n\nRe-running \`/apikey\` for the same user resets the grant so they can claim a fresh key.`,
+    });
+  } catch (err) {
+    console.error('apikey error:', err);
+    await interaction.editReply({
+      content: `❌ Failed to grant key: ${err?.message || err}`,
+    });
   }
 });
 
 // ─── Login ──────────────────────────────────────────────────
 if (!BOT_TOKEN) {
-  console.error('❌ BOT_TOKEN not set. Create a .env file or set the environment variable.');
+  console.error('❌ BOT_TOKEN not set. Set it as an environment variable.');
+  process.exit(1);
+}
+if (!process.env.DATABASE_URL) {
+  console.error('❌ DATABASE_URL not set. Set it as an environment variable (the Turso URL, same one the website uses).');
   process.exit(1);
 }
 
